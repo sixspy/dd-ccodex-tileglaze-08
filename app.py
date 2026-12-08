@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.bootstrap.db import bootstrap, table_counts
+from backend.bootstrap.db import bootstrap, table_counts, connect as db_connect
 from backend.bootstrap import operators
 from backend.mes import (
     glaze_line,
@@ -22,6 +22,7 @@ from backend.mes import (
     shadow_hold,
     spray_booth,
     tile_dispatch,
+    trial_sale,
     formatters,
 )
 from backend.mes.cut_hooks import visc_glaze_stub
@@ -78,9 +79,25 @@ def _user(authorization: str | None = None, x_token: str | None = None, write: b
         raise HTTPException(401, str(e)) from e
 
 
+def _writer(authorization: str | None = None, x_token: str | None = None):
+    """出售/装车/回收等业务写席位：已登录且不是只读质检席（viewer → 403）。"""
+    user = _user(authorization, x_token)
+    if user.get("role") == "viewer":
+        raise HTTPException(403, "只读质检席禁止写入出售标记")
+    return user
+
+
 @app.exception_handler(RuleError)
 async def _rule(_: Request, exc: RuleError):
     return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.exception_handler(trial_sale.TrialSaleBlocked)
+async def _trial_sale_blocked(_: Request, exc: trial_sale.TrialSaleBlocked):
+    return JSONResponse(
+        {"ok": False, "error": exc.message, "code": exc.code, **exc.extra},
+        status_code=exc.http_status,
+    )
 
 
 class LoginBody(BaseModel):
@@ -123,8 +140,11 @@ def api_mes_runs(
     _user(authorization, x_token)
     items = glaze_line.list_runs(conn(), status=status, q=q, car=car)
     summary = glaze_line.status_summary(conn())
+    formatted = formatters.format_run_list(items)
+    for item in formatted:
+        item["marker"] = trial_sale.batch_marker(conn(), item)
     return {
-        "items": formatters.format_run_list(items),
+        "items": formatted,
         "summary": summary,
         "summary_text": formatters.brief_summary(summary),
         "filters": {"status": status, "q": q, "car": car},
@@ -139,9 +159,11 @@ def api_mes_run_detail(
 ):
     _user(authorization, x_token)
     try:
-        return glaze_line.get_run_detail(conn(), run_id)
+        detail = glaze_line.get_run_detail(conn(), run_id)
     except KeyError as e:
         raise HTTPException(404, str(e)) from e
+    detail["marker"] = trial_sale.batch_marker(conn(), detail["run"])
+    return detail
 
 
 @app.get("/api/mes/cars")
@@ -150,7 +172,8 @@ def api_mes_cars(
     x_token: str | None = Header(default=None),
 ):
     _user(authorization, x_token)
-    return {"items": formatters.format_car_list(kiln_cars.list_cars(conn()))}
+    cars = kiln_cars.annotate_current_run(conn(), kiln_cars.list_cars(conn()))
+    return {"items": formatters.format_car_list(cars)}
 
 
 @app.get("/api/mes/reclaim")
@@ -160,7 +183,8 @@ def api_mes_reclaim(
     x_token: str | None = Header(default=None),
 ):
     _user(authorization, x_token)
-    return {"items": formatters.format_reclaim_list(reclaim.list_reclaim(conn(), q=q))}
+    rows = reclaim.annotate_run_trial(conn(), reclaim.list_reclaim(conn(), q=q))
+    return {"items": formatters.format_reclaim_list(rows)}
 
 
 @app.get("/api/mes/booths")
@@ -226,6 +250,175 @@ def api_mes_shadow(
 ):
     _user(authorization, x_token)
     return {"items": shadow_hold.list_bins(conn())}
+
+
+# ---------------------------------------------------------------------------
+# tileglaze-08：试样砖被调度标成可售批次
+# 甲=同事务核验硬拦；乙=影子扣留 + 解除后原子升正；车道按批次互斥；
+# 只读质检席可核对并退回调度条。
+# ---------------------------------------------------------------------------
+
+class SaleMarkBody(BaseModel):
+    mode: str = "jia"  # jia | yi
+    reason: str = ""
+
+
+class TrialReleaseBody(BaseModel):
+    reason: str = ""
+
+
+class DispatchReturnBody(BaseModel):
+    run_no: str
+    reason: str = ""
+
+
+class CarLoadBody(BaseModel):
+    run_no: str
+    stage: str = "load"  # load | kiln_mouth（靠近窑口）
+
+
+class ReclaimRegisterBody(BaseModel):
+    batch_no: str
+    run_id: int
+    pail_no: str
+    line_code: str = "L1"
+    reclaim_g: float | None = None
+    wet_g: float | None = None
+
+
+@app.post("/api/mes/runs/{run_no}/sale-mark")
+def api_sale_mark(
+    run_no: str,
+    body: SaleMarkBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    user = _writer(authorization, x_token)
+    mode = body.mode if body.mode in ("jia", "yi") else "jia"
+    # 互斥车道：调度与质检并发改同一批次出售标记时在此排队
+    with mutex_lane.lane_exclusive(trial_sale.lane_name(run_no)):
+        wconn = db_connect()
+        try:
+            if mode == "yi":
+                result = trial_sale.hold_trial_mislabel_yi(
+                    wconn, run_no, actor=user["username"],
+                    channel="dispatch", reason=body.reason,
+                )
+            else:
+                result = trial_sale.mark_sale_jia(
+                    wconn, run_no, actor=user["username"], reason=body.reason
+                )
+            run = trial_sale.get_run_by_no(wconn, run_no)
+            result["marker"] = trial_sale.batch_marker(wconn, run)
+            return result
+        finally:
+            wconn.close()
+
+
+@app.post("/api/mes/runs/{run_no}/trial-release")
+def api_trial_release(
+    run_no: str,
+    body: TrialReleaseBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    user = _writer(authorization, x_token)
+    wconn = db_connect()
+    try:
+        result = trial_sale.release_trial_yi(
+            wconn, run_no, actor=user["username"], reason=body.reason
+        )
+        run = trial_sale.get_run_by_no(wconn, run_no)
+        result["marker"] = trial_sale.batch_marker(wconn, run)
+        return result
+    finally:
+        wconn.close()
+
+
+@app.post("/api/mes/shadow/{bin_id}/promote")
+def api_shadow_promote(
+    bin_id: int,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    user = _writer(authorization, x_token)
+    wconn = db_connect()
+    try:
+        return trial_sale.promote_shadow_yi(
+            wconn, bin_id=bin_id, actor=user["username"]
+        )
+    finally:
+        wconn.close()
+
+
+@app.get("/api/mes/qc/review")
+def api_qc_review(
+    run_no: str = Query(...),
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    # 任何登录席位（含只读质检席 view01）都可核对调度条裁决
+    _user(authorization, x_token)
+    return qc_delta.review_dispatch_strip(conn(), run_no)
+
+
+@app.post("/api/mes/qc/dispatch-return")
+def api_qc_dispatch_return(
+    body: DispatchReturnBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    # 退回调度条是质检核对动作：只读质检席也可执行（但不能写出售标记）
+    user = _user(authorization, x_token)
+    wconn = db_connect()
+    try:
+        return qc_delta.return_dispatch_strip(
+            wconn, body.run_no, actor=user["username"], reason=body.reason
+        )
+    finally:
+        wconn.close()
+
+
+@app.post("/api/mes/cars/{car_no}/load")
+def api_car_load(
+    car_no: str,
+    body: CarLoadBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    user = _writer(authorization, x_token)
+    wconn = db_connect()
+    try:
+        car = kiln_cars.load_run_guarded(
+            wconn, car_no, body.run_no, stage=body.stage, actor=user["username"]
+        )
+        return {"ok": True, "car": car}
+    finally:
+        wconn.close()
+
+
+@app.post("/api/mes/reclaim/register")
+def api_reclaim_register(
+    body: ReclaimRegisterBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    user = _writer(authorization, x_token)
+    wconn = db_connect()
+    try:
+        item = reclaim.register_product_reclaim(
+            wconn,
+            body.batch_no,
+            body.run_id,
+            body.pail_no,
+            body.line_code,
+            reclaim_g=body.reclaim_g,
+            wet_g=body.wet_g,
+            actor=user["username"],
+        )
+        return {"ok": True, "item": item}
+    finally:
+        wconn.close()
 
 
 @app.get("/api/mes/stubs")

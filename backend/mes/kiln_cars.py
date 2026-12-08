@@ -41,6 +41,102 @@ def attach_run(conn: sqlite3.Connection, car_no: str, run_id: int) -> dict[str, 
     return get_car(conn, car_no)
 
 
+def load_run_guarded(
+    conn: sqlite3.Connection,
+    car_no: str,
+    run_no: str,
+    *,
+    stage: str = "load",
+    actor: str = "kiln01",
+) -> dict[str, Any]:
+    """窑车装车/靠近窑口的 f08 守卫。
+
+    试片章红圈还在的试样批次，即使窑车已靠近窑口（stage='kiln_mouth'）
+    也不得被当成可售批次装进窑；出售标记不合法（质检章未回等）同样拦截。
+    放行后才写 ``kiln_cars`` 并记 ``kiln_load_guard`` 事件。
+    """
+    from backend.mes import trial_sale
+
+    car = get_car(conn, car_no)
+    run = trial_sale.get_run_by_no(conn, run_no)
+
+    if run.get("car_no") and run["car_no"] != car_no:
+        raise trial_sale.TrialSaleBlocked(
+            "car_run_mismatch",
+            f"批次{run_no}挂的是窑车{run['car_no']}，不能装到{car_no}",
+            car_no=car_no,
+            run_no=run_no,
+            http_status=400,
+        )
+
+    if trial_sale.trial_stamp_present(run):
+        raise trial_sale.TrialSaleBlocked(
+            "trial_cannot_load",
+            f"试片章红圈还在，{car_no}靠近窑口也不能把{run_no}试样当成可售装进窑",
+            car_no=car_no,
+            run_no=run_no,
+            stage=stage,
+        )
+
+    marker = trial_sale.batch_marker(conn, run)
+    if int(run.get("sale_flag") or 0) == 1 and not marker["sale_visible"]:
+        raise trial_sale.TrialSaleBlocked(
+            "sale_not_visible",
+            f"{run_no}出售标记不合法（质检章未回或试样未正规解除），{car_no}不得装车",
+            car_no=car_no,
+            run_no=run_no,
+        )
+
+    now = _now()
+    load_status = "at_kiln_mouth" if stage == "kiln_mouth" else "loaded"
+    conn.execute(
+        "UPDATE kiln_cars SET last_run_id=?, load_status=?, updated_at=? WHERE car_no=?",
+        (run["id"], load_status, now, car_no),
+    )
+    conn.execute(
+        "INSERT INTO run_events(run_id, event_type, detail, created_at) VALUES (?,?,?,?)",
+        (
+            run["id"],
+            "kiln_load_guard",
+            f"{actor} 守卫放行：{car_no} 装载 {run_no}（stage={stage}）",
+            now,
+        ),
+    )
+    conn.commit()
+    return get_car(conn, car_no)
+
+
+def annotate_current_run(
+    conn: sqlite3.Connection, cars: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """为窑车行补上“当前挂的批次”及其试样/可售标记（窑车页核对 K-11 用）。"""
+    from backend.mes import trial_sale
+
+    annotated: list[dict[str, Any]] = []
+    for car in cars:
+        item = dict(car)
+        row = conn.execute(
+            "SELECT * FROM glaze_runs WHERE car_no=? ORDER BY id DESC LIMIT 1",
+            (car["car_no"],),
+        ).fetchone()
+        if row:
+            run = dict(row)
+            marker = trial_sale.batch_marker(conn, run)
+            item["current_run_id"] = run["id"]
+            item["current_run_no"] = run["run_no"]
+            item["current_trial_present"] = marker["trial_stamp_present"]
+            item["current_sale_visible"] = marker["sale_visible"]
+            item["current_marker"] = marker
+        else:
+            item["current_run_id"] = None
+            item["current_run_no"] = None
+            item["current_trial_present"] = False
+            item["current_sale_visible"] = False
+            item["current_marker"] = None
+        annotated.append(item)
+    return annotated
+
+
 def pressure_flag(conn: sqlite3.Connection, car_no: str, ok: bool) -> dict[str, Any]:
     conn.execute(
         "UPDATE kiln_cars SET pressure_ok=?, updated_at=? WHERE car_no=?",

@@ -32,7 +32,11 @@ SCHEMA = [
         kiln_zone TEXT,
         note TEXT,
         created_at TEXT,
-        updated_at TEXT
+        updated_at TEXT,
+        sale_flag INTEGER NOT NULL DEFAULT 0,
+        sale_tag TEXT,
+        sale_mode TEXT,
+        trial_released INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS kiln_cars (
         id INTEGER PRIMARY KEY,
@@ -100,6 +104,18 @@ SCHEMA = [
         payload TEXT,
         promoted INTEGER DEFAULT 0
     )""",
+    """CREATE TABLE IF NOT EXISTS sale_tags (
+        id INTEGER PRIMARY KEY,
+        run_id INTEGER NOT NULL,
+        run_no TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        label TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'formal',
+        bin_id INTEGER,
+        actor TEXT,
+        reason TEXT,
+        created_at TEXT
+    )""",
     """CREATE TABLE IF NOT EXISTS stamp_rows (
         id INTEGER PRIMARY KEY,
         run_id INTEGER,
@@ -117,7 +133,25 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_runs_status ON glaze_runs(status)",
     "CREATE INDEX IF NOT EXISTS idx_runs_car ON glaze_runs(car_no)",
     "CREATE INDEX IF NOT EXISTS idx_runs_no ON glaze_runs(run_no)",
+    "CREATE INDEX IF NOT EXISTS idx_sale_tags_run ON sale_tags(run_no, status)",
 ]
+
+# tileglaze-08：旧库 glaze_runs 缺少出售栏时的轻量列迁移（CREATE TABLE IF NOT
+# EXISTS 不会给已存在的表补列）。
+_GLAZE_RUNS_ADDED_COLUMNS = [
+    ("sale_flag", "INTEGER NOT NULL DEFAULT 0"),
+    ("sale_tag", "TEXT"),
+    ("sale_mode", "TEXT"),
+    ("trial_released", "INTEGER NOT NULL DEFAULT 0"),
+]
+
+
+def migrate_glaze_runs(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(glaze_runs)")}
+    for name, decl in _GLAZE_RUNS_ADDED_COLUMNS:
+        if name not in cols:
+            conn.execute(f"ALTER TABLE glaze_runs ADD COLUMN {name} {decl}")
+    conn.commit()
 
 
 def connect() -> sqlite3.Connection:
@@ -133,6 +167,7 @@ def bootstrap() -> sqlite3.Connection:
     for sql in SCHEMA:
         conn.execute(sql)
     conn.commit()
+    migrate_glaze_runs(conn)
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         seed(conn)
     return conn

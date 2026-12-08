@@ -44,8 +44,8 @@ createApp({
     </nav>
     <main class="main-pad">
       <LoginView v-if="!token" @logged-in="onLogin" :api="api" />
-      <MesRunsView v-else-if="tab === '淋釉批次'" :api="api" />
-      <CarsView v-else-if="tab === '窑车'" :api="api" />
+      <MesRunsView v-else-if="tab === '淋釉批次'" :api="api" :user="user" />
+      <CarsView v-else-if="tab === '窑车'" :api="api" :user="user" />
       <ReclaimView v-else-if="tab === '回收釉'" :api="api" />
       <BoothsView v-else-if="tab === '喷釉位'" :api="api" />
     </main>
